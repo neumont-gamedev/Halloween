@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Face Mesh Import and Overlay</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background: #1a1a1a;
+            color: white;
+        }
+        .container { max-width: 1200px; margin: 0 auto; }
+        .video-container { position: relative; display: inline-block; margin: 20px; }
+        #video { width: 640px; height: 480px; transform: scaleX(-1); background:#000; object-fit: cover; }
+        #canvas { position: absolute; top: 0; left: 0; width: 640px; height: 480px; transform: scaleX(-1); pointer-events:none; }
+        .video-container.fullscreen { position: fixed; inset: 0; margin: 0; width: 100vw; height: 100vh; z-index: 9999; }
+        .video-container.fullscreen #video, .video-container.fullscreen #canvas { width: 100vw; height: 100vh; }
+        .controls { background:#2a2a2a; padding:16px; border-radius:10px; margin: 10px 0; }
+        button { background:#4CAF50; color:#fff; border:none; padding:10px 18px; margin:5px; border-radius:6px; cursor:pointer; }
+        button:disabled { background:#666; cursor:not-allowed; }
+        input[type="number"]{ width:80px; }
+        .row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+        .label { color:#bbb; }
+        .status { font-weight:bold; color:#4CAF50; }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <h1>Face Mesh Import and Overlay</h1>
+      <div class="video-container">
+        <video id="video" autoplay muted playsinline></video>
+        <canvas id="canvas"></canvas>
+      </div>
+
+      <div class="controls">
+        <div class="row">
+          <button id="startBtn" onclick="startCamera()">Start Camera</button>
+          <button onclick="enterFullscreen()">Fullscreen</button>
+          <input type="file" id="objInput" accept=".obj" onchange="onObjSelected(event)" />
+          <input type="file" id="texInput" accept="image/*" onchange="onTextureSelected(event)" />
+          <label><input type="checkbox" id="showMeshCk" checked onchange="toggleLiveMesh(this.checked)"> Show live face mesh</label>
+          <label><input type="checkbox" id="showOverlayCk" checked onchange="toggleOverlay(this.checked)"> Show overlay</label>
+          <label>Overlay alpha: <input type="range" id="overlayAlpha" min="0" max="1" step="0.01" value="0.9" oninput="setOverlayAlpha(this.value)"> <span id="overlayAlphaVal">0.90</span></label>
+          <span class="label">Mapping mode:</span>
+          <label><input type="radio" name="mapMode" value="index" checked onchange="setMapMode('index')"> Index</label>
+          <label><input type="radio" name="mapMode" value="fit" onchange="setMapMode('fit')"> 3-point fit</label>
+          <span class="label">OBJ anchor indices:</span>
+          <label>X: <input type="number" id="vx" value="0" min="0"></label>
+          <label>Y: <input type="number" id="vy" value="1" min="0"></label>
+          <label>Z: <input type="number" id="vz" value="2" min="0"></label>
+          <button id="applyBtn" onclick="applyMapping()" disabled>Apply Mapping</button>
+        </div>
+        <div class="row">
+          <span class="status" id="status">Load camera and OBJ to begin.</span>
+          <span class="label">Faces: <span id="faceCount">0</span></span>
+          <span class="label">Landmarks: <span id="landmarkCount">0</span></span>
+          <span class="label">OBJ: <span id="objInfo">none</span></span>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      let video, canvas, ctx;
+      let faceMesh;
+      let lastLandmarks = null; // most recent MediaPipe landmarks (first face)
+      let importedOBJ = null;   // { vertices: [{x,y,z}], faces: [{v:[vi,vi,vi], vt:[ti,tj,tk]|null}] , uvs: [[u,v]] }
+      let mapMode = 'index';    // 'index' or 'fit'
+      let overlayReady = false; // mapping applied
+      let showLiveMesh = true;
+      let showOverlay = true;
+      let overlayAlpha = 0.9;
+      let textureImage = null;  // HTMLImageElement
+      let textureReady = false;
+
+      function setMapMode(mode){ mapMode = mode; }
+
+      async function startCamera() {
+        try {
+          video = document.getElementById('video');
+          canvas = document.getElementById('canvas');
+          ctx = canvas.getContext('2d');
+          canvas.width = 640; canvas.height = 480;
+
+          const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+          video.srcObject = stream;
+          video.onloadedmetadata = () => {
+            initFaceMesh();
+            document.getElementById('startBtn').disabled = true;
+            setStatus('Camera ready. Import an OBJ and choose mapping.');
+            resizeCanvasToVideo();
+          };
+        } catch (e) {
+          console.error(e);
+          setStatus('Camera error: ' + e.message);
+        }
+      }
+
+      function initFaceMesh(){
+        faceMesh = new FaceMesh({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}` });
+        faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+        faceMesh.onResults(onResults);
+        const camera = new Camera(video, { onFrame: async () => { await faceMesh.send({ image: video }); }, width: 640, height: 480 });
+        camera.start();
+      }
+
+      function onResults(results){
+        ctx.save();
+        ctx.clearRect(0,0,canvas.width, canvas.height);
+        if (results.multiFaceLandmarks && results.multiFaceLandmarks.length){
+          const lm = results.multiFaceLandmarks[0];
+          lastLandmarks = lm;
+          document.getElementById('faceCount').textContent = results.multiFaceLandmarks.length;
+          document.getElementById('landmarkCount').textContent = lm.length;
+
+          // Optional: draw tessellation lines with correct cover mapping
+          if (showLiveMesh) {
+            drawLiveMesh(lm);
+          }
+
+          if (importedOBJ && overlayReady){
+            drawOBJOverlay(lm);
+          }
+        } else {
+          document.getElementById('faceCount').textContent = '0';
+          document.getElementById('landmarkCount').textContent = '0';
+          lastLandmarks = null;
+        }
+        ctx.restore();
+      }
+
+      function getCoverMapping(){
+        const cw = canvas.width, ch = canvas.height;
+        const vw = (video && video.videoWidth) ? video.videoWidth : 640;
+        const vh = (video && video.videoHeight) ? video.videoHeight : 480;
+        const scale = Math.max(cw / vw, ch / vh);
+        const dx = (cw - vw * scale) * 0.5;
+        const dy = (ch - vh * scale) * 0.5;
+        return { vw, vh, cw, ch, scale, dx, dy };
+      }
+
+      function mapNormToCanvas(x, y){
+        const m = getCoverMapping();
+        return {
+          x: x * m.vw * m.scale + m.dx,
+          y: y * m.vh * m.scale + m.dy
+        };
+      }
+
+      function drawLiveMesh(landmarks){
+        ctx.strokeStyle = '#ffffff40';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let k=0; k<FACEMESH_TESSELATION.length; k++){
+          const edge = FACEMESH_TESSELATION[k];
+          const i = edge[0], j = edge[1];
+          const a = landmarks[i], b = landmarks[j];
+          if (!a || !b) continue;
+          const pa = mapNormToCanvas(a.x, a.y);
+          const pb = mapNormToCanvas(b.x, b.y);
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+        }
+        ctx.stroke();
+      }
+
+      function setStatus(msg){ document.getElementById('status').textContent = msg; }
+
+      function onObjSelected(evt){
+        const file = evt.target.files && evt.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try{
+            importedOBJ = parseOBJ(e.target.result);
+            document.getElementById('objInfo').textContent = `${importedOBJ.vertices.length}v / ${importedOBJ.faces.length}f`;
+            document.getElementById('applyBtn').disabled = false;
+            setStatus('OBJ loaded. Click Apply Mapping to overlay.');
+          }catch(err){
+            console.error(err);
+            setStatus('Failed to parse OBJ: ' + err.message);
+          }
+        };
+        reader.readAsText(file);
+      }
+
+      function parseOBJ(text){
+        const lines = text.split(/\r?\n/);
+        const vertices = [];
+        const faces = [];
+        const uvs = [];
+        for (const line of lines){
+          const l = line.trim(); if (!l || l.startsWith('#')) continue;
+          if (l.startsWith('v ')){
+            const p = l.split(/\s+/);
+            vertices.push({ x: parseFloat(p[1]), y: parseFloat(p[2]), z: parseFloat(p[3]) });
+          } else if (l.startsWith('vt ')){
+            const p = l.split(/\s+/);
+            uvs.push([ parseFloat(p[1]), parseFloat(p[2]) ]);
+          } else if (l.startsWith('f ')){
+            const ps = l.substring(2).trim().split(/\s+/);
+            if (ps.length < 3) continue;
+            const vIdx = []; const vtIdx = [];
+            for (let k=0;k<3;k++){
+              const tok = ps[k];
+              const parts = tok.split('/');
+              const vi = parseInt(parts[0],10);
+              if (!Number.isFinite(vi)) continue;
+              vIdx.push(vi);
+              if (parts.length>1 && parts[1] !== ''){
+                const ti = parseInt(parts[1],10);
+                if (Number.isFinite(ti)) vtIdx.push(ti);
+              }
+            }
+            if (vIdx.length===3){
+              faces.push({ v: vIdx, vt: vtIdx.length===3 ? vtIdx : null });
+            }
+          }
+        }
+        if (!vertices.length) throw new Error('OBJ has no vertices');
+        return { vertices, faces, uvs };
+      }
+
+      function onTextureSelected(evt){
+        const file = evt.target.files && evt.target.files[0];
+        if (!file) return;
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          textureImage = img;
+          textureReady = true;
+          setStatus('Texture loaded. If UVs present, triangles will be textured.');
+        };
+        img.onerror = () => setStatus('Failed to load texture image');
+        img.src = url;
+      }
+
+      function toggleLiveMesh(v){ showLiveMesh = v; }
+      function toggleOverlay(v){ showOverlay = v; }
+      function setOverlayAlpha(v){ overlayAlpha = Math.max(0, Math.min(1, parseFloat(v)||0)); document.getElementById('overlayAlphaVal').textContent = overlayAlpha.toFixed(2); }
+
+      function enterFullscreen(){
+        const container = document.querySelector('.video-container');
+        if (!container) return;
+        container.classList.add('fullscreen');
+        const req = container.requestFullscreen || container.webkitRequestFullscreen || container.msRequestFullscreen;
+        if (req) req.call(container);
+      }
+
+      function resizeCanvasToVideo(){
+        if (!video || !canvas) return;
+        const rect = video.getBoundingClientRect();
+        const w = Math.max(1, Math.round(rect.width));
+        const h = Math.max(1, Math.round(rect.height));
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+      }
+
+      document.addEventListener('fullscreenchange', () => {
+        const container = document.querySelector('.video-container');
+        if (!document.fullscreenElement) {
+          if (container) container.classList.remove('fullscreen');
+        }
+        resizeCanvasToVideo();
+      });
+
+      window.addEventListener('resize', resizeCanvasToVideo);
+
+      function applyMapping(){
+        if (!importedOBJ){ setStatus('Load an OBJ first'); return; }
+        if (!lastLandmarks){ setStatus('Need a detected face'); return; }
+        overlayReady = true;
+        setStatus(`Mapping mode: ${mapMode}. Rendering overlay...`);
+      }
+
+      function drawOBJOverlay(landmarks){
+        if (!importedOBJ) return;
+        const W = canvas.width, H = canvas.height;
+        // Build 2D positions for OBJ vertices according to mapping mode
+        let points2D;
+        if (mapMode === 'index'){
+          points2D = mapIndex(landmarks, importedOBJ.vertices.length);
+        } else {
+          const vi = [parseInt(document.getElementById('vx').value,10)||0, parseInt(document.getElementById('vy').value,10)||1, parseInt(document.getElementById('vz').value,10)||2];
+          points2D = mapFit3(landmarks, importedOBJ.vertices, vi);
+        }
+
+        const faces = importedOBJ.faces;
+        if (!showOverlay) return;
+        if (faces && faces.length){
+          if (textureReady && importedOBJ.uvs && importedOBJ.uvs.length){
+            for (let f=0; f<faces.length; f++){
+              const face = faces[f];
+              const a = face.v[0]-1, b = face.v[1]-1, c = face.v[2]-1;
+              if (!points2D[a] || !points2D[b] || !points2D[c]) continue;
+              if (!face.vt || face.vt.length!==3) continue;
+              const ta = face.vt[0]-1, tb = face.vt[1]-1, tc = face.vt[2]-1;
+              if (ta<0||tb<0||tc<0||ta>=importedOBJ.uvs.length||tb>=importedOBJ.uvs.length||tc>=importedOBJ.uvs.length) continue;
+              drawTexturedTri(points2D[a], points2D[b], points2D[c], importedOBJ.uvs[ta], importedOBJ.uvs[tb], importedOBJ.uvs[tc]);
+            }
+          }
+          // Wireframe overlay follows the live mesh visibility toggle
+          if (showLiveMesh) {
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = `rgba(255,200,0,${overlayAlpha.toFixed(3)})`;
+            for (let f=0; f<faces.length; f++){
+              const face = faces[f];
+              const a = face.v[0]-1, b = face.v[1]-1, c = face.v[2]-1;
+              if (!points2D[a] || !points2D[b] || !points2D[c]) continue;
+              ctx.beginPath();
+              ctx.moveTo(points2D[a].x, points2D[a].y);
+              ctx.lineTo(points2D[b].x, points2D[b].y);
+              ctx.lineTo(points2D[c].x, points2D[c].y);
+              ctx.closePath();
+              ctx.stroke();
+            }
+          }
+        } else {
+          // If no faces, draw points
+          ctx.fillStyle = `rgba(0,200,255,${overlayAlpha.toFixed(3)})`;
+          for (let i=0;i<points2D.length;i++){
+            const p = points2D[i]; if (!p) continue;
+            ctx.fillRect(p.x-1, p.y-1, 2, 2);
+          }
+        }
+      }
+
+      function drawTexturedTri(p0, p1, p2, uv0, uv1, uv2){
+        // UVs expected in [0,1]; convert to pixel space
+        const iw = textureImage.width, ih = textureImage.height;
+        const sx0 = uv0[0]*iw, sy0 = (1-uv0[1])*ih; // flip V from OBJ to image
+        const sx1 = uv1[0]*iw, sy1 = (1-uv1[1])*ih;
+        const sx2 = uv2[0]*iw, sy2 = (1-uv2[1])*ih;
+
+        const dx0 = p0.x, dy0 = p0.y;
+        const dx1 = p1.x, dy1 = p1.y;
+        const dx2 = p2.x, dy2 = p2.y;
+
+        // Compute affine transform from source triangle (sx,sy) to dest (dx,dy)
+        const T = affineFromTriangles(sx0, sy0, sx1, sy1, sx2, sy2, dx0, dy0, dx1, dy1, dx2, dy2);
+        if (!T) return;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(dx0, dy0);
+        ctx.lineTo(dx1, dy1);
+        ctx.lineTo(dx2, dy2);
+        ctx.closePath();
+        ctx.clip();
+        ctx.setTransform(T.a, T.b, T.c, T.d, T.e, T.f);
+        // Ensure standard compositing so PNG transparency is honored
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = overlayAlpha;
+        ctx.drawImage(textureImage, 0, 0);
+        ctx.restore();
+      }
+
+      function affineFromTriangles(sx0,sy0,sx1,sy1,sx2,sy2, dx0,dy0,dx1,dy1,dx2,dy2){
+        // Solve M * [sx sy 1]^T = [dx dy 1]^T with M as 3x3 (affine)
+        const det = sx0*(sy1 - sy2) - sy0*(sx1 - sx2) + (sx1*sy2 - sy1*sx2);
+        if (Math.abs(det) < 1e-8) return null;
+        const invDet = 1/det;
+        // Inverse of source matrix
+        const m00 =  (sy1 - sy2) * invDet;
+        const m01 = -(sx1 - sx2) * invDet;
+        const m02 =  (sx1*sy2 - sy1*sx2) * invDet;
+        const m10 =  (sy2 - sy0) * invDet;
+        const m11 = -(sx2 - sx0) * invDet;
+        const m12 =  (sx2*sy0 - sy2*sx0) * invDet;
+        const m20 =  (sy0 - sy1) * invDet;
+        const m21 = -(sx0 - sx1) * invDet;
+        const m22 =  (sx0*sy1 - sy0*sx1) * invDet;
+
+        // Compute affine for X and Y rows
+        // [a c e] = [dx0 dx1 dx2] * invSrc; [b d f] = [dy0 dy1 dy2] * invSrc
+        const a = dx0*m00 + dx1*m10 + dx2*m20;
+        const c = dx0*m01 + dx1*m11 + dx2*m21;
+        const e = dx0*m02 + dx1*m12 + dx2*m22;
+        const b = dy0*m00 + dy1*m10 + dy2*m20;
+        const d = dy0*m01 + dy1*m11 + dy2*m21;
+        const f = dy0*m02 + dy1*m12 + dy2*m22;
+        return { a, b, c, d, e, f };
+      }
+
+      // Index mapping: use landmark i -> vertex i (clamped). Project to canvas.
+      function mapIndex(landmarks, vertexCount){
+        const N = Math.min(landmarks.length, vertexCount);
+        const pts = new Array(vertexCount);
+        for (let i=0;i<N;i++){
+          const lm = landmarks[i];
+          pts[i] = mapNormToCanvas(lm.x, lm.y);
+        }
+        return pts;
+      }
+
+      // 3-point fit: align OBJ anchors to three facial landmarks (default: nose tip 1, left eye outer 33, right eye outer 263)
+      function mapFit3(landmarks, vertices, vi){
+        const lmIdx = [1, 33, 263];
+        // target points in screen (pixels) with cover mapping
+        const dst = lmIdx.map(idx => mapNormToCanvas(landmarks[idx].x, landmarks[idx].y));
+        // source OBJ anchors in 2D: we use projected x,y (ignore z); normalize to zero-mean
+        const src = vi.map(i => ({ x: vertices[i].x, y: vertices[i].y }));
+        const T = solveSimilarity(src, dst);
+        // apply to every OBJ vertex (using x,y only)
+        const pts = new Array(vertices.length);
+        for (let i=0;i<vertices.length;i++){
+          const p = vertices[i];
+          pts[i] = applySimilarity(T, { x: p.x, y: p.y });
+        }
+        return pts;
+      }
+
+      // Solve similarity transform (a,b,tx,ty) with x' = a*x - b*y + tx; y' = b*x + a*y + ty
+      function solveSimilarity(src, dst){
+        // compute centroids
+        const n = src.length;
+        let sx=0, sy=0, dx=0, dy=0;
+        for (let i=0;i<n;i++){ sx += src[i].x; sy += src[i].y; dx += dst[i].x; dy += dst[i].y; }
+        sx/=n; sy/=n; dx/=n; dy/=n;
+        // centered sets
+        let sxx=0, sxy=0, syx=0, syy=0, denom=0;
+        for (let i=0;i<n;i++){
+          const x = src[i].x - sx, y = src[i].y - sy;
+          const X = dst[i].x - dx, Y = dst[i].y - dy;
+          sxx += x*X + y*Y;    // a numerator
+          sxy += x*Y - y*X;    // b numerator
+          denom += x*x + y*y;  // scale denom
+        }
+        const a = denom ? (sxx / denom) : 1;
+        const b = denom ? (sxy / denom) : 0;
+        const tx = dx - (a*sx - b*sy);
+        const ty = dy - (b*sx + a*sy);
+        return { a, b, tx, ty };
+      }
+
+      function applySimilarity(T, p){
+        return { x: T.a*p.x - T.b*p.y + T.tx, y: T.b*p.x + T.a*p.y + T.ty };
+      }
+    </script>
+  </body>
+ </html>
+
+

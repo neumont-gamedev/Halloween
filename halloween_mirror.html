@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Halloween Zombie Mirror</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: 'Courier New', monospace;
+            overflow: hidden;
+        }
+        
+        #container {
+            position: relative;
+            border: 3px solid #8B0000;
+            border-radius: 15px;
+            box-shadow: 0 0 30px #FF6B35;
+            background: #1a1a1a;
+        }
+        
+        #video {
+            width: 640px;
+            height: 480px;
+            transform: scaleX(-1);
+            border-radius: 10px;
+        }
+        
+        #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 640px;
+            height: 480px;
+            transform: scaleX(-1);
+            pointer-events: none;
+            border-radius: 10px;
+        }
+        
+        #controls {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            background: rgba(0,0,0,0.7);
+            padding: 10px;
+            border-radius: 5px;
+            color: #FF6B35;
+        }
+        
+        button {
+            background: #8B0000;
+            color: white;
+            border: none;
+            padding: 8px 15px;
+            margin: 5px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        
+        button:hover {
+            background: #A0522D;
+        }
+        
+        #status {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            color: #FF6B35;
+            background: rgba(0,0,0,0.7);
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-size: 12px;
+        }
+        
+        .loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #FF6B35;
+            font-size: 18px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <video id="video" autoplay muted></video>
+        <canvas id="canvas"></canvas>
+        <div id="controls">
+            <button onclick="toggleEffect()">Toggle Eye Spheres</button>
+            <button onclick="toggleLandmarks()">Toggle Landmarks</button>
+        </div>
+        <div id="status">Initializing camera...</div>
+        <div id="loading" class="loading">🧟‍♂️ Summoning zombie powers... 🧟‍♀️</div>
+    </div>
+
+    <script>
+        let video, canvas, ctx;
+        let faceMesh;
+        let effectEnabled = true;
+        let showLandmarks = false;
+        let eyeSphereSize = 5; // Eye sphere size
+        let landmarkSphereSize = 2; // Landmark sphere size
+        let lastResults = null;
+        
+        
+        // Initialize the application
+        async function init() {
+            video = document.getElementById('video');
+            canvas = document.getElementById('canvas');
+            ctx = canvas.getContext('2d');
+            
+            // Set canvas size
+            canvas.width = 640;
+            canvas.height = 480;
+            
+            try {
+                // Get webcam access
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: 640, height: 480, facingMode: 'user' }
+                });
+                video.srcObject = stream;
+                
+                // Wait for video to load
+                video.onloadedmetadata = () => {
+                    document.getElementById('loading').style.display = 'none';
+                    document.getElementById('status').textContent = 'Camera ready - Look into the mirror... 👻';
+                    initFaceDetection();
+                };
+                
+            } catch (err) {
+                document.getElementById('status').textContent = 'Error: Could not access camera';
+                document.getElementById('loading').textContent = '❌ Camera access denied';
+                console.error('Camera error:', err);
+            }
+        }
+        
+        // Initialize noise canvas for texture generation
+        function initNoiseCanvas() {
+            noiseCanvas = document.createElement('canvas');
+            noiseCanvas.width = 640;
+            noiseCanvas.height = 480;
+            noiseCtx = noiseCanvas.getContext('2d');
+            generateNoiseTexture();
+        }
+        
+        // Generate realistic skin texture noise
+        function generateNoiseTexture() {
+            const imageData = noiseCtx.createImageData(640, 480);
+            const data = imageData.data;
+            
+            for (let i = 0; i < data.length; i += 4) {
+                // Generate Perlin-like noise for skin texture
+                const x = (i / 4) % 640;
+                const y = Math.floor((i / 4) / 640);
+                
+                // Multi-octave noise for realistic skin texture
+                let noise = 0;
+                noise += Math.sin(x * 0.01) * Math.cos(y * 0.01) * 0.5;
+                noise += Math.sin(x * 0.05) * Math.cos(y * 0.05) * 0.25;
+                noise += Math.sin(x * 0.1) * Math.cos(y * 0.1) * 0.125;
+                noise += (Math.random() - 0.5) * 0.1; // Random variation
+                
+                // Convert to skin-like colors
+                const intensity = (noise + 1) * 0.5; // Normalize to 0-1
+                data[i] = 120 + intensity * 40;     // Red channel
+                data[i + 1] = 100 + intensity * 30; // Green channel  
+                data[i + 2] = 80 + intensity * 20;  // Blue channel
+                data[i + 3] = 255;                  // Alpha channel
+            }
+            
+            noiseCtx.putImageData(imageData, 0, 0);
+        }
+        
+        // Initialize MediaPipe Face Mesh
+        function initFaceDetection() {
+            try {
+                console.log('Initializing MediaPipe Face Mesh...');
+                
+                faceMesh = new FaceMesh({
+                    locateFile: (file) => {
+                        return `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`;
+                    }
+                });
+                
+                faceMesh.setOptions({
+                    maxNumFaces: 1,
+                    refineLandmarks: true,
+                    minDetectionConfidence: 0.3,  // Lowered for easier detection
+                    minTrackingConfidence: 0.3    // Lowered for easier detection
+                });
+                
+                faceMesh.onResults(onResults);
+                
+                // Start camera
+                const camera = new Camera(video, {
+                    onFrame: async () => {
+                        try {
+                            await faceMesh.send({image: video});
+                        } catch (error) {
+                            console.error('Error sending frame to MediaPipe:', error);
+                        }
+                    },
+                    width: 640,
+                    height: 480
+                });
+                camera.start();
+                
+                // Add video event listeners for debugging
+                video.addEventListener('loadeddata', () => {
+                    console.log('Video loaded, dimensions:', video.videoWidth, 'x', video.videoHeight);
+                });
+                
+                video.addEventListener('play', () => {
+                    console.log('Video started playing');
+                });
+                
+                console.log('MediaPipe initialized successfully');
+            } catch (error) {
+                console.error('MediaPipe initialization failed:', error);
+                // Fallback: start rendering loop anyway for testing
+                console.log('Starting fallback rendering mode...');
+            }
+        }
+        
+        // Handle MediaPipe results
+        function onResults(results) {
+            lastResults = results;
+            updateStatus();
+        }
+        
+        // Update status display
+        function updateStatus() {
+            if (lastResults && lastResults.multiFaceLandmarks && lastResults.multiFaceLandmarks.length > 0) {
+                const eyeStatus = effectEnabled ? 'ON' : 'OFF';
+                const landmarkStatus = showLandmarks ? 'ON' : 'OFF';
+                document.getElementById('status').textContent = 
+                    `Face detected! Eyes: ${eyeStatus} | Landmarks: ${landmarkStatus} 👁️`;
+            } else {
+                document.getElementById('status').textContent = 'Looking for face... 👀';
+            }
+        }
+        
+        // Main rendering loop
+        function renderLoop() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            if (lastResults && lastResults.multiFaceLandmarks && lastResults.multiFaceLandmarks.length > 0) {
+                const landmarks = lastResults.multiFaceLandmarks[0];
+                
+                // Draw landmarks if enabled
+                if (showLandmarks) {
+                    drawAllLandmarks(landmarks);
+                }
+                
+                // Draw white spheres at eye locations if effect is enabled
+                if (effectEnabled) {
+                    drawEyeSpheres(landmarks);
+                }
+            }
+            
+            requestAnimationFrame(renderLoop);
+        }
+        
+        // Draw all landmarks as blue spheres
+        function drawAllLandmarks(landmarks) {
+            for (let i = 0; i < landmarks.length; i++) {
+                const landmark = landmarks[i];
+                const x = landmark.x * canvas.width;
+                const y = landmark.y * canvas.height;
+                drawBlueSphere(x, y, landmarkSphereSize);
+            }
+        }
+        
+        // Draw white spheres at eye locations
+        function drawEyeSpheres(landmarks) {
+            // Left eye center (landmark 468)
+            const leftEye = landmarks[468];
+            // Right eye center (landmark 473) 
+            const rightEye = landmarks[473];
+            
+            if (leftEye) {
+                const leftX = leftEye.x * canvas.width;
+                const leftY = leftEye.y * canvas.height;
+                const leftZ = leftEye.z; // Z coordinate for depth
+                const leftSize = calculateSphereSize(leftZ);
+                drawWhiteSphere(leftX, leftY, leftSize);
+            }
+            
+            if (rightEye) {
+                const rightX = rightEye.x * canvas.width;
+                const rightY = rightEye.y * canvas.height;
+                const rightZ = rightEye.z; // Z coordinate for depth
+                const rightSize = calculateSphereSize(rightZ);
+                drawWhiteSphere(rightX, rightY, rightSize);
+            }
+        }
+        
+        // Calculate sphere size based on face distance (Z coordinate)
+        function calculateSphereSize(z) {
+            // Z coordinate: negative values = closer to camera, positive = farther
+            // Normalize Z to a scale factor (0.5 to 2.0 range)
+            const minZ = -0.5; // Closest expected distance
+            const maxZ = 0.5;  // Farthest expected distance
+            
+            // Clamp Z value to expected range
+            const clampedZ = Math.max(minZ, Math.min(maxZ, z));
+            
+            // Convert to scale factor (closer = larger spheres)
+            const normalizedZ = (clampedZ - minZ) / (maxZ - minZ);
+            const scaleFactor = 2.0 - normalizedZ; // Invert so closer = larger
+            
+            // Apply scale to base eye sphere size
+            return eyeSphereSize * scaleFactor;
+        }
+        
+        // Draw a simple white sphere
+        function drawWhiteSphere(x, y, size) {
+            ctx.save();
+            
+            // Create gradient for 3D effect
+            const gradient = ctx.createRadialGradient(
+                x - size * 0.3, y - size * 0.3, 0,
+                x, y, size
+            );
+            gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+            gradient.addColorStop(0.7, 'rgba(200, 200, 200, 1)');
+            gradient.addColorStop(1, 'rgba(150, 150, 150, 1)');
+            
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.arc(x, y, size, 0, Math.PI * 2);
+            ctx.fill();
+            
+            ctx.restore();
+        }
+        
+        // Draw a simple blue sphere
+        function drawBlueSphere(x, y, size) {
+            ctx.save();
+            
+            // Create gradient for 3D effect
+            const gradient = ctx.createRadialGradient(
+                x - size * 0.3, y - size * 0.3, 0,
+                x, y, size
+            );
+            gradient.addColorStop(0, 'rgba(100, 150, 255, 1)');
+            gradient.addColorStop(0.7, 'rgba(50, 100, 200, 1)');
+            gradient.addColorStop(1, 'rgba(0, 50, 150, 1)');
+            
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.arc(x, y, size, 0, Math.PI * 2);
+            ctx.fill();
+            
+            ctx.restore();
+        }
+        
+        // Test effects for when no face is detected
+        function drawTestEffects() {
+            const centerX = canvas.width / 2;
+            const centerY = canvas.height / 2;
+            
+            // Draw test skin discoloration
+            ctx.save();
+            ctx.globalCompositeOperation = 'multiply';
+            ctx.globalAlpha = 0.5;
+            ctx.drawImage(noiseCanvas, 0, 0);
+            
+            const zombieGradient = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, 200);
+            zombieGradient.addColorStop(0, 'rgba(150, 180, 140, 0.3)');
+            zombieGradient.addColorStop(1, 'rgba(80, 100, 60, 0.7)');
+            ctx.fillStyle = zombieGradient;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.restore();
+            
+            // Draw test zombie eyes
+            drawGlowingEye(centerX - 50, centerY - 40, 0.8);
+            drawGlowingEye(centerX + 50, centerY - 40, 0.8);
+            
+            // Draw test mouth
+            drawZombieMouth(centerX, centerY + 40);
+            
+            // Draw test scars
+            drawZombieScars(centerX, centerY);
+            
+            // Add "Looking for face..." indicator
+            ctx.save();
+            ctx.fillStyle = 'rgba(255, 100, 100, 0.8)';
+            ctx.font = '20px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText('Looking for face...', centerX, centerY + 100);
+            ctx.restore();
+        }
+        
+        // Draw 3D spheres at facial landmarks
+        function drawSpheres(landmarks) {
+            const time = Date.now() * 0.001;
+            let spheresDrawn = 0;
+            
+            // Draw spheres at key landmarks
+            for (let i = 0; i < keyLandmarks.length; i++) {
+                const landmarkIndex = keyLandmarks[i];
+                if (landmarkIndex < landmarks.length) {
+                    const landmark = landmarks[landmarkIndex];
+                    const x = landmark.x * canvas.width;
+                    const y = landmark.y * canvas.height;
+                    const z = landmark.z * 100; // Scale z for depth effect
+                    
+                    draw3DSphere(x, y, z, time + i * 0.1);
+                    spheresDrawn++;
+                }
+            }
+            
+            // Update sphere count for display
+            sphereCount = spheresDrawn;
+        }
+        
+        // Draw a 3D sphere with perspective
+        function draw3DSphere(x, y, z, time) {
+            const baseRadius = sphereSize;
+            const depthScale = Math.max(0.3, 1 - z * 0.01);
+            const radius = baseRadius * depthScale;
+            const pulse = Math.sin(time * 3) * 0.3 + 1;
+            const finalRadius = radius * pulse;
+            
+            // Create gradient for 3D effect
+            const gradient = ctx.createRadialGradient(
+                x - finalRadius * 0.3, y - finalRadius * 0.3, 0,
+                x, y, finalRadius
+            );
+            
+            // Color based on landmark type and intensity
+            const colors = getSphereColor(intensity);
+            gradient.addColorStop(0, colors.highlight);
+            gradient.addColorStop(0.7, colors.mid);
+            gradient.addColorStop(1, colors.shadow);
+            
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.arc(x, y, finalRadius, 0, Math.PI * 2);
+            ctx.fill();
+            
+            // Add glow effect
+            const glowGradient = ctx.createRadialGradient(x, y, 0, x, y, finalRadius * 2);
+            glowGradient.addColorStop(0, `rgba(255, 100, 100, ${0.3 * depthScale})`);
+            glowGradient.addColorStop(1, 'rgba(255, 100, 100, 0)');
+            
+            ctx.fillStyle = glowGradient;
+            ctx.beginPath();
+            ctx.arc(x, y, finalRadius * 2, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        
+        // Get sphere colors based on intensity
+        function getSphereColor(intensity) {
+            const colorSets = [
+                { // Light
+                    highlight: 'rgba(100, 200, 255, 0.9)',
+                    mid: 'rgba(50, 150, 255, 0.7)',
+                    shadow: 'rgba(0, 100, 200, 0.5)'
+                },
+                { // Medium
+                    highlight: 'rgba(255, 150, 100, 0.9)',
+                    mid: 'rgba(255, 100, 50, 0.7)',
+                    shadow: 'rgba(200, 50, 0, 0.5)'
+                },
+                { // Heavy
+                    highlight: 'rgba(255, 50, 50, 0.9)',
+                    mid: 'rgba(200, 0, 0, 0.7)',
+                    shadow: 'rgba(100, 0, 0, 0.5)'
+                }
+            ];
+            return colorSets[intensity];
+        }
+        
+        // Draw zombie effect overlay using face landmarks
+        function drawZombieEffect(landmarks) {
+            if (!landmarks || landmarks.length === 0) return;
+            
+            // Find key facial points
+            const leftEye = landmarks[33];
+            const rightEye = landmarks[362];
+            const nose = landmarks[1];
+            const mouth = landmarks[13];
+            
+            if (leftEye && rightEye && nose && mouth) {
+                const leftEyeX = leftEye.x * canvas.width;
+                const leftEyeY = leftEye.y * canvas.height;
+                const rightEyeX = rightEye.x * canvas.width;
+                const rightEyeY = rightEye.y * canvas.height;
+                const noseX = nose.x * canvas.width;
+                const noseY = nose.y * canvas.height;
+                const mouthX = mouth.x * canvas.width;
+                const mouthY = mouth.y * canvas.height;
+                
+                // Draw realistic skin discoloration first
+                drawRealisticSkinDiscoloration(landmarks);
+                
+                // Draw zombie effects at actual facial locations
+                drawZombieEyes(leftEyeX, leftEyeY, rightEyeX, rightEyeY);
+                drawZombieMouth(mouthX, mouthY);
+                drawZombieScars(noseX, noseY);
+                drawAtmosphere();
+            }
+        }
+        
+        // Draw realistic skin discoloration using face mesh
+        function drawRealisticSkinDiscoloration(landmarks) {
+            console.log('Drawing realistic skin discoloration...');
+            const alpha = intensity === 0 ? 0.3 : intensity === 1 ? 0.5 : 0.7;
+            
+            // Save current context state
+            ctx.save();
+            
+            // Set blend mode for realistic skin overlay
+            ctx.globalCompositeOperation = 'multiply';
+            ctx.globalAlpha = alpha;
+            
+            // Create face mask from landmarks
+            ctx.beginPath();
+            const faceOutline = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+            
+            for (let i = 0; i < faceOutline.length; i++) {
+                const landmark = landmarks[faceOutline[i]];
+                if (landmark) {
+                    const x = landmark.x * canvas.width;
+                    const y = landmark.y * canvas.height;
+                    if (i === 0) {
+                        ctx.moveTo(x, y);
+                    } else {
+                        ctx.lineTo(x, y);
+                    }
+                }
+            }
+            ctx.closePath();
+            ctx.clip();
+            
+            // Apply skin texture with zombie discoloration
+            ctx.drawImage(noiseCanvas, 0, 0);
+            
+            // Add zombie skin color overlay
+            const zombieGradient = ctx.createRadialGradient(
+                canvas.width / 2, canvas.height / 2, 0,
+                canvas.width / 2, canvas.height / 2, canvas.width / 2
+            );
+            zombieGradient.addColorStop(0, `rgba(150, 180, 140, ${alpha * 0.3})`);
+            zombieGradient.addColorStop(0.5, `rgba(120, 140, 100, ${alpha * 0.5})`);
+            zombieGradient.addColorStop(1, `rgba(80, 100, 60, ${alpha * 0.7})`);
+            
+            ctx.fillStyle = zombieGradient;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            // Restore context state
+            ctx.restore();
+        }
+        
+        function drawZombieEyes(leftX, leftY, rightX, rightY) {
+            const alpha = intensity === 0 ? 0.6 : intensity === 1 ? 0.8 : 1.0;
+            
+            // Left eye
+            drawGlowingEye(leftX, leftY, alpha);
+            // Right eye
+            drawGlowingEye(rightX, rightY, alpha);
+        }
+        
+        function drawGlowingEye(x, y, alpha) {
+            ctx.save();
+            
+            // Eye socket shadow with realistic blending
+            ctx.globalCompositeOperation = 'multiply';
+            ctx.globalAlpha = alpha * 0.8;
+            ctx.fillStyle = `rgba(30, 30, 30, 1)`;
+            ctx.beginPath();
+            ctx.arc(x, y, 25, 0, Math.PI * 2);
+            ctx.fill();
+            
+            // Glowing red eye with screen blend for realistic glow
+            ctx.globalCompositeOperation = 'screen';
+            ctx.globalAlpha = alpha;
+            const glowGradient = ctx.createRadialGradient(x, y, 0, x, y, 20);
+            glowGradient.addColorStop(0, `rgba(255, 50, 50, 1)`);
+            glowGradient.addColorStop(0.5, `rgba(200, 30, 30, 0.8)`);
+            glowGradient.addColorStop(1, `rgba(100, 0, 0, 0.3)`);
+            
+            ctx.fillStyle = glowGradient;
+            ctx.beginPath();
+            ctx.arc(x, y, 15, 0, Math.PI * 2);
+            ctx.fill();
+            
+            // Bright center with additive blending
+            ctx.globalCompositeOperation = 'lighter';
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = `rgba(255, 100, 100, 1)`;
+            ctx.beginPath();
+            ctx.arc(x, y, 5, 0, Math.PI * 2);
+            ctx.fill();
+            
+            ctx.restore();
+        }
+        
+        function drawZombieMouth(x, y) {
+            const alpha = intensity === 0 ? 0.5 : intensity === 1 ? 0.7 : 0.9;
+            
+            ctx.save();
+            
+            // Dark mouth cavity with multiply blend
+            ctx.globalCompositeOperation = 'multiply';
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = `rgba(20, 10, 10, 1)`;
+            ctx.beginPath();
+            ctx.ellipse(x, y, 40, 15, 0, 0, Math.PI * 2);
+            ctx.fill();
+            
+            // Teeth/fangs with normal blend
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = `rgba(200, 180, 150, 1)`;
+            for (let i = 0; i < 6; i++) {
+                const toothX = x - 30 + i * 12;
+                const toothHeight = Math.random() * 8 + 6;
+                ctx.fillRect(toothX, y - 8, 4, toothHeight);
+            }
+            
+            // Blood effect with overlay blend for realistic blood
+            ctx.globalCompositeOperation = 'overlay';
+            ctx.globalAlpha = alpha * 0.8;
+            ctx.fillStyle = `rgba(150, 0, 0, 1)`;
+            ctx.beginPath();
+            ctx.ellipse(x, y + 10, 20, 5, 0, 0, Math.PI * 2);
+            ctx.fill();
+            
+            ctx.restore();
+        }
+        
+        function drawZombieScars(centerX, centerY) {
+            const alpha = intensity === 0 ? 0.4 : intensity === 1 ? 0.6 : 0.8;
+            
+            ctx.save();
+            
+            // Scar across forehead with multiply blend for realistic depth
+            ctx.globalCompositeOperation = 'multiply';
+            ctx.globalAlpha = alpha;
+            ctx.strokeStyle = `rgba(100, 0, 0, 1)`;
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(centerX - 50, centerY - 80);
+            ctx.quadraticCurveTo(centerX, centerY - 85, centerX + 60, centerY - 75);
+            ctx.stroke();
+            
+            // Cheek scar
+            ctx.beginPath();
+            ctx.moveTo(centerX + 40, centerY - 20);
+            ctx.quadraticCurveTo(centerX + 50, centerY, centerX + 35, centerY + 20);
+            ctx.stroke();
+            
+            // Add some stitches with overlay blend
+            ctx.globalCompositeOperation = 'overlay';
+            ctx.globalAlpha = alpha;
+            ctx.strokeStyle = `rgba(80, 60, 40, 1)`;
+            ctx.lineWidth = 2;
+            for (let i = 0; i < 5; i++) {
+                const stitchX = centerX - 45 + i * 20;
+                const stitchY = centerY - 80 + Math.sin(i) * 3;
+                ctx.beginPath();
+                ctx.moveTo(stitchX - 5, stitchY - 3);
+                ctx.lineTo(stitchX + 5, stitchY + 3);
+                ctx.stroke();
+            }
+            
+            ctx.restore();
+        }
+        
+        function drawAtmosphere() {
+            // Add some floating particles
+            const time = Date.now() * 0.001;
+            ctx.fillStyle = 'rgba(100, 255, 100, 0.1)';
+            
+            for (let i = 0; i < 10; i++) {
+                const x = (Math.sin(time + i) * 200) + canvas.width / 2;
+                const y = (Math.cos(time * 0.7 + i) * 100) + canvas.height / 2;
+                const size = Math.sin(time + i * 2) * 2 + 3;
+                
+                ctx.beginPath();
+                ctx.arc(x, y, size, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+        
+        // Toggle effect on/off
+        function toggleEffect() {
+            effectEnabled = !effectEnabled;
+            updateStatus();
+        }
+        
+        // Toggle landmarks on/off
+        function toggleLandmarks() {
+            showLandmarks = !showLandmarks;
+            updateStatus();
+        }
+        
+        // Start the application
+        init();
+        renderLoop();
+    </script>
+</body>
+</html>

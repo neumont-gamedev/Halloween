@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Face Mesh to OBJ Exporter</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background: #1a1a1a;
+            color: white;
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        
+        .video-container {
+            position: relative;
+            display: inline-block;
+            margin: 20px;
+            border: 2px solid #333;
+            border-radius: 10px;
+            overflow: hidden;
+        }
+        
+        #video {
+            width: 640px;
+            height: 480px;
+            transform: scaleX(-1);
+        }
+        
+        #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 640px;
+            height: 480px;
+            transform: scaleX(-1);
+        }
+        
+        .controls {
+            background: #2a2a2a;
+            padding: 20px;
+            border-radius: 10px;
+            margin: 20px 0;
+        }
+        
+        button {
+            background: #4CAF50;
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            margin: 5px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 16px;
+        }
+        
+        button:hover {
+            background: #45a049;
+        }
+        
+        button:disabled {
+            background: #666;
+            cursor: not-allowed;
+        }
+        
+        .export-btn {
+            background: #2196F3;
+        }
+        
+        .export-btn:hover {
+            background: #1976D2;
+        }
+        
+        .info {
+            background: #333;
+            padding: 15px;
+            border-radius: 5px;
+            margin: 10px 0;
+        }
+        
+        .status {
+            font-weight: bold;
+            color: #4CAF50;
+        }
+        
+        .preview {
+            background: #2a2a2a;
+            padding: 20px;
+            border-radius: 10px;
+            margin: 20px 0;
+            white-space: pre-wrap;
+            font-family: monospace;
+            font-size: 12px;
+            max-height: 300px;
+            overflow-y: auto;
+        }
+        
+        #downloadLink {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🎭 MediaPipe Face Mesh to OBJ Exporter</h1>
+        
+        <div class="video-container">
+            <video id="video" autoplay muted></video>
+            <canvas id="canvas"></canvas>
+        </div>
+        
+        <div class="controls">
+            <h3>📹 Camera Controls</h3>
+            <button id="startBtn" onclick="startCamera()">Start Camera</button>
+            <button id="captureBtn" onclick="captureFace()" disabled>Capture Face Mesh</button>
+            <button class="export-btn" id="exportBtn" onclick="console.log('Export button clicked'); exportOBJ();" disabled>Export as OBJ</button>
+            <button onclick="exportTestCube()">Export Test Cube</button>
+            <button onclick="clearCapture()">Clear</button>
+            
+            <div class="info">
+                <div class="status" id="status">Click "Start Camera" to begin</div>
+                <div>Landmarks detected: <span id="landmarkCount">0</span></div>
+                <div>Faces detected: <span id="faceCount">0</span></div>
+            </div>
+        </div>
+        
+        <div class="controls">
+            <h3>⚙️ Export Settings</h3>
+            <label>
+                <input type="checkbox" id="includeTexture" checked>
+                Include texture coordinates (UV mapping)
+            </label><br><br>
+            <label>
+                <input type="checkbox" id="smoothNormals" checked>
+                Generate smooth normals
+            </label><br><br>
+            <label>
+                Scale factor: <input type="number" id="scaleFactor" value="100" min="1" max="1000" step="10">
+            </label>
+        </div>
+        
+        <div id="objPreview" class="preview" style="display: none;">
+            <h3>📄 OBJ File Preview (first 50 lines):</h3>
+            <div id="objContent"></div>
+        </div>
+        
+        <a id="downloadLink" download="face_mesh.obj"></a>
+    </div>
+
+    <script>
+        let video, canvas, ctx;
+        let faceMesh;
+        let currentLandmarks = null;
+        let isProcessing = false;
+        
+        
+        // Use MediaPipe's built-in face mesh topology
+        let FACE_TRIANGLES = [];
+        
+        async function startCamera() {
+            try {
+                video = document.getElementById('video');
+                canvas = document.getElementById('canvas');
+                ctx = canvas.getContext('2d');
+                
+                canvas.width = 640;
+                canvas.height = 480;
+                
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: 640, height: 480, facingMode: 'user' }
+                });
+                
+                video.srcObject = stream;
+                
+                video.onloadedmetadata = () => {
+                    initFaceMesh();
+                    document.getElementById('startBtn').disabled = true;
+                    document.getElementById('captureBtn').disabled = false;
+                    updateStatus('Camera ready - Position your face in view');
+                };
+                
+            } catch (err) {
+                updateStatus('Error: Could not access camera');
+                console.error('Camera error:', err);
+            }
+        }
+        
+        function initFaceMesh() {
+            faceMesh = new FaceMesh({
+                locateFile: (file) => {
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`;
+                }
+            });
+            
+            faceMesh.setOptions({
+                maxNumFaces: 1,
+                refineLandmarks: true,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            
+            faceMesh.onResults(onResults);
+            
+            // Initialize face mesh topology from MediaPipe
+            initFaceMeshTopology();
+            
+            const camera = new Camera(video, {
+                onFrame: async () => {
+                    if (!isProcessing) {
+                        await faceMesh.send({image: video});
+                    }
+                },
+                width: 640,
+                height: 480
+            });
+            
+            camera.start();
+        }
+        
+        function initFaceMeshTopology() {
+            // Start fresh with a simple, working approach
+            // Use MediaPipe's built-in face mesh tessellation directly
+            FACE_TRIANGLES = [];
+            
+            try {
+                // Get the tessellation from MediaPipe
+                const tessellation = FACEMESH_TESSELATION;
+                console.log(`MediaPipe tessellation has ${tessellation.length} edges`);
+                
+                // Simple approach: create triangles from every 3 consecutive edges
+                for (let i = 0; i < tessellation.length - 5; i += 6) {
+                    const a = tessellation[i];
+                    const b = tessellation[i + 1];
+                    const c = tessellation[i + 2];
+                    const d = tessellation[i + 3];
+                    const e = tessellation[i + 4];
+                    const f = tessellation[i + 5];
+                    
+                    // Create two triangles from the 6 vertices
+                    FACE_TRIANGLES.push([a, b, c]);
+                    FACE_TRIANGLES.push([d, e, f]);
+                }
+                
+                console.log(`Generated ${FACE_TRIANGLES.length} triangles from tessellation`);
+                
+                // If we still don't have enough, add some basic face triangles
+                if (FACE_TRIANGLES.length < 100) {
+                    console.log('Adding basic face triangles...');
+                    const basicTriangles = [
+                        // Face outline
+                        [10, 338, 297], [297, 332, 284], [284, 251, 389], [389, 356, 454],
+                        [454, 323, 361], [361, 288, 397], [397, 365, 379], [379, 378, 400],
+                        [400, 377, 152], [152, 148, 176], [176, 149, 150], [150, 136, 172],
+                        [172, 58, 132], [132, 93, 234], [234, 127, 162], [162, 21, 54],
+                        [54, 103, 67], [67, 109, 10],
+                        
+                        // Eyes
+                        [33, 7, 163], [163, 144, 145], [145, 153, 154], [154, 155, 133],
+                        [362, 382, 381], [381, 380, 374], [374, 373, 390], [390, 249, 263],
+                        
+                        // Nose
+                        [1, 2, 5], [5, 4, 6], [6, 19, 20], [20, 94, 125],
+                        
+                        // Mouth
+                        [61, 84, 17], [17, 314, 405], [405, 320, 307], [307, 375, 321]
+                    ];
+                    
+                    FACE_TRIANGLES = FACE_TRIANGLES.concat(basicTriangles);
+                }
+                
+                console.log(`Final triangle count: ${FACE_TRIANGLES.length}`);
+                
+            } catch (error) {
+                console.error('Error initializing face mesh topology:', error);
+                FACE_TRIANGLES = [];
+            }
+        }
+        
+        function onResults(results) {
+            ctx.save();
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            if (results.multiFaceLandmarks) {
+                document.getElementById('faceCount').textContent = results.multiFaceLandmarks.length;
+                
+                for (const landmarks of results.multiFaceLandmarks) {
+                    document.getElementById('landmarkCount').textContent = landmarks.length;
+                    
+                    // Draw face mesh triangles with unique colors
+                    drawFaceMeshTriangles(ctx, landmarks);
+                    
+                    // Draw face mesh outline
+                    drawConnectors(ctx, landmarks, FACEMESH_TESSELATION, {color: '#FFFFFF80', lineWidth: 1});
+                    drawConnectors(ctx, landmarks, FACEMESH_RIGHT_EYE, {color: '#FF3030'});
+                    drawConnectors(ctx, landmarks, FACEMESH_LEFT_EYE, {color: '#30FF30'});
+                    drawConnectors(ctx, landmarks, FACEMESH_LIPS, {color: '#E0E0E0'});
+                    
+                    // Store current landmarks for capture
+                    if (!isProcessing) {
+                        currentLandmarks = landmarks;
+                    }
+                }
+            } else {
+                document.getElementById('faceCount').textContent = '0';
+                document.getElementById('landmarkCount').textContent = '0';
+                currentLandmarks = null;
+            }
+            
+            ctx.restore();
+        }
+        
+        function captureFace() {
+            if (!currentLandmarks) {
+                updateStatus('No face detected! Please position your face in view.');
+                return;
+            }
+            
+            isProcessing = true;
+            updateStatus('Face mesh captured! Ready to export.');
+            document.getElementById('exportBtn').disabled = false;
+            
+            // Show preview of captured landmarks
+            showLandmarkPreview();
+        }
+        
+        function showLandmarkPreview() {
+            if (!currentLandmarks) return;
+            
+            const preview = `Captured ${currentLandmarks.length} 3D landmarks
+            
+Sample landmarks:
+${currentLandmarks.slice(0, 5).map((landmark, i) => 
+    `Point ${i}: x=${landmark.x.toFixed(4)}, y=${landmark.y.toFixed(4)}, z=${landmark.z.toFixed(4)}`
+).join('\n')}
+...`;
+            
+            document.getElementById('objPreview').style.display = 'block';
+            document.getElementById('objContent').textContent = preview;
+        }
+        
+        function exportOBJ() {
+            console.log('exportOBJ function called');
+            
+            if (!currentLandmarks) {
+                updateStatus('No face mesh to export!');
+                console.log('No currentLandmarks available');
+                return;
+            }
+            
+            console.log('Starting OBJ export...');
+            
+            const scaleFactor = parseFloat(document.getElementById('scaleFactor').value);
+            const includeTexture = document.getElementById('includeTexture').checked;
+            const smoothNormals = document.getElementById('smoothNormals').checked;
+            
+            console.log(`Exporting OBJ with ${currentLandmarks.length} vertices and ${FACE_TRIANGLES.length} triangles`);
+            console.log('Sample landmarks:', currentLandmarks.slice(0, 3));
+            console.log('Sample triangles:', FACE_TRIANGLES.slice(0, 5));
+            
+            // Validate triangles
+            let validTriangles = 0;
+            FACE_TRIANGLES.forEach(triangle => {
+                if (triangle.length === 3 && 
+                    triangle[0] < currentLandmarks.length && 
+                    triangle[1] < currentLandmarks.length && 
+                    triangle[2] < currentLandmarks.length) {
+                    validTriangles++;
+                }
+            });
+            console.log(`Valid triangles: ${validTriangles} out of ${FACE_TRIANGLES.length}`);
+            
+            try {
+                const objContent = generateOBJ(currentLandmarks, scaleFactor, includeTexture, smoothNormals);
+                console.log('OBJ content generated, length:', objContent.length);
+                
+                // Create download
+                const blob = new Blob([objContent], { type: 'text/plain' });
+                const url = URL.createObjectURL(blob);
+                
+                const downloadLink = document.getElementById('downloadLink');
+                downloadLink.href = url;
+                downloadLink.download = `face_mesh_${Date.now()}.obj`;
+                downloadLink.click();
+                
+                console.log('Download link clicked');
+                
+                // Show preview
+                const lines = objContent.split('\n');
+                const preview = lines.slice(0, 50).join('\n') + 
+                    (lines.length > 50 ? `\n\n... and ${lines.length - 50} more lines` : '');
+                
+                document.getElementById('objContent').textContent = preview;
+                updateStatus(`OBJ file exported with ${currentLandmarks.length} vertices and ${FACE_TRIANGLES.length} triangles!`);
+                
+            } catch (error) {
+                console.error('Error during OBJ export:', error);
+                updateStatus('Error during export: ' + error.message);
+            }
+        }
+
+        
+		function generateOBJ(landmarks, scaleFactor = 100, includeTexture = true, smoothNormals = true) {
+            let obj = '';
+            
+            // Header
+            obj += '# Face mesh exported from MediaPipe\n';
+            obj += `# Generated on ${new Date().toISOString()}\n`;
+            obj += `# Vertices: ${landmarks.length}\n`;
+            obj += `# Scale factor: ${scaleFactor}\n\n`;
+            
+			// Vertices (v) - Unity compatible coordinates, centered around (0,0,0)
+			// First convert all to 3D, then compute centroid, then output centered vertices
+			const convertedVertices = new Array(landmarks.length);
+			let sumX = 0, sumY = 0, sumZ = 0, validCount = 0;
+			for (let i = 0; i < landmarks.length; i++) {
+				const landmark = landmarks[i];
+				if (!landmark || typeof landmark.x !== 'number' || typeof landmark.y !== 'number' || typeof landmark.z !== 'number') {
+					convertedVertices[i] = { x: 0, y: 0, z: 0, valid: false };
+					continue;
+				}
+
+                // before converting landmarks → 3D
+                const aspect = (typeof canvas !== 'undefined' && canvas) ? (canvas.width / canvas.height) : 1;
+				
+                const x = (landmark.x - 0.5) * scaleFactor * aspect; // center X around 0
+				const y = (0.5 - landmark.y) * scaleFactor; // flip Y and center around 0
+				const z = -landmark.z * scaleFactor;        // flip Z so forward is positive
+				convertedVertices[i] = { x, y, z, valid: true };
+				sumX += x; sumY += y; sumZ += z; validCount++;
+			}
+			const cx = validCount > 0 ? sumX / validCount : 0;
+			const cy = validCount > 0 ? sumY / validCount : 0;
+			const cz = validCount > 0 ? sumZ / validCount : 0;
+			
+			obj += '# Centered Vertices (around 0,0,0)\n';
+			obj += `# Center: ${cx.toFixed(6)} ${cy.toFixed(6)} ${cz.toFixed(6)}\n`;
+			const centered = new Array(convertedVertices.length);
+			for (let i = 0; i < convertedVertices.length; i++) {
+				const v = convertedVertices[i];
+				const cxv = v.x - cx;
+				const cyv = v.y - cy;
+				const czv = v.z - cz;
+				centered[i] = { x: cxv, y: cyv, z: czv };
+				obj += `v ${cxv.toFixed(6)} ${cyv.toFixed(6)} ${czv.toFixed(6)}\n`;
+			}
+            
+            obj += '\n';
+            
+			// Texture coordinates (vt) - Planar mapping based on centered XY extents
+			if (includeTexture) {
+				obj += '# Texture coordinates (planar, centered)\n';
+				let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+				for (let i = 0; i < centered.length; i++) {
+					const v = centered[i];
+					if (!isFinite(v.x) || !isFinite(v.y)) continue;
+					if (v.x < minX) minX = v.x; if (v.x > maxX) maxX = v.x;
+					if (v.y < minY) minY = v.y; if (v.y > maxY) maxY = v.y;
+				}
+				const rangeX = (maxX - minX) || 1;
+				const rangeY = (maxY - minY) || 1;
+				for (let i = 0; i < centered.length; i++) {
+					const v = centered[i];
+					const u = (v.x - minX) / rangeX;     // 0..1 left→right; center ≈0.5
+					const vv = (v.y - minY) / rangeY;     // flipped V relative to previous (bottom→top)
+					obj += `vt ${u.toFixed(6)} ${vv.toFixed(6)}\n`;
+				}
+				obj += '\n';
+			}
+            
+            // Normals (vn) - if requested
+            // Vertex Normals (vn)
+            if (smoothNormals) {
+                obj += '# Vertex normals\n';
+                const normals = computeVertexNormals(landmarks, FACE_TRIANGLES);
+				normals.forEach(normal => {
+					// Normals already computed in flipped-Z space; write directly
+					obj += `vn ${normal.x.toFixed(6)} ${normal.y.toFixed(6)} ${normal.z.toFixed(6)}\n`;
+				});
+                obj += '\n';
+            }
+            
+            // Faces (f)
+            obj += '# Faces\n';
+            
+            // Check if we have valid triangles
+            if (FACE_TRIANGLES.length === 0) {
+                console.warn('No triangles generated! Creating simple face outline...');
+                // Create a simple face outline as fallback
+                const faceOutline = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+                for (let i = 0; i < faceOutline.length - 2; i++) {
+                    const a = faceOutline[i] + 1;
+                    const b = faceOutline[i + 1] + 1;
+                    const c = faceOutline[i + 2] + 1;
+                    obj += `f ${a} ${b} ${c}\n`;
+                }
+            } else {
+                console.log('Faces generated');
+                FACE_TRIANGLES.forEach(triangle => {
+                    // Validate triangle indices
+                    if (triangle.length !== 3) return;
+                    const [a, b, c] = triangle;
+                    if (a >= landmarks.length || b >= landmarks.length || c >= landmarks.length) {
+                        console.warn(`Invalid triangle indices: ${a}, ${b}, ${c} (max: ${landmarks.length - 1})`);
+                        return;
+                    }
+                    
+                    // OBJ indices are 1-based
+                    const a1 = a[0] + 1;
+                    const b1 = b[0] + 1;
+                    const c1 = c[0] + 1;
+                                      
+                    if (includeTexture && smoothNormals) {
+                        obj += `f ${a1}/${a1}/${a1} ${b1}/${b1}/${b1} ${c1}/${c1}/${c1}\n`;
+                    } else if (includeTexture) {
+                        obj += `f ${a1}/${a1} ${b1}/${b1} ${c1}/${c1}\n`;
+                    } else if (smoothNormals) {
+                        obj += `f ${a1}//${a1} ${b1}//${b1} ${c1}//${c1}\n`;
+                    } else {
+                        obj += `f ${a1} ${b1} ${c1}\n`;
+                    }
+                   
+                });
+            }
+            
+            return obj;
+        }
+        
+		function computeVertexNormals(landmarks, triangles) {
+			const vertexCount = landmarks.length;
+			const normals = new Array(vertexCount).fill(null).map(() => ({ x: 0, y: 0, z: 0 }));
+			const counts = new Array(vertexCount).fill(0);
+            const aspect = (typeof canvas !== 'undefined' && canvas) ? (canvas.width / canvas.height) : 1;
+
+			// Some triangles may contain indices wrapped in arrays (e.g., [idx])
+			const coerceIndex = (idx) => Array.isArray(idx) ? idx[0] : idx;
+
+			for (let t = 0; t < triangles.length; t++) {
+				let [i0, i1, i2] = triangles[t];
+				i0 = coerceIndex(i0);
+				i1 = coerceIndex(i1);
+				i2 = coerceIndex(i2);
+
+				if (
+					typeof i0 !== 'number' || typeof i1 !== 'number' || typeof i2 !== 'number' ||
+					i0 < 0 || i1 < 0 || i2 < 0 ||
+					i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount
+				) {
+					continue;
+				}
+
+				const v0 = landmarks[i0];
+				const v1 = landmarks[i1];
+				const v2 = landmarks[i2];
+
+				if (!v0 || !v1 || !v2) continue;
+				if (
+					typeof v0.x !== 'number' || typeof v0.y !== 'number' || typeof v0.z !== 'number' ||
+					typeof v1.x !== 'number' || typeof v1.y !== 'number' || typeof v1.z !== 'number' ||
+					typeof v2.x !== 'number' || typeof v2.y !== 'number' || typeof v2.z !== 'number'
+				) {
+					continue;
+				}
+
+				// Edge vectors (account for flipped Z in exported geometry)
+                const z0 = -v0.z, z1 = -v1.z, z2 = -v2.z;
+                const e1x = (v1.x - v0.x) * aspect;
+                const e1y =  v1.y - v0.y;
+                const e1z =  z1 - z0;
+                const e2x = (v2.x - v0.x) * aspect;
+                const e2y =  v2.y - v0.y;
+                const e2z =  z2 - z0;
+
+				// Skip degenerate faces
+				const eps = 1e-8;
+				if (
+					(Math.abs(e1x) < eps && Math.abs(e1y) < eps && Math.abs(e1z) < eps) ||
+					(Math.abs(e2x) < eps && Math.abs(e2y) < eps && Math.abs(e2z) < eps)
+				) {
+					continue;
+				}
+
+				// Face normal (cross product)
+				let nx = e1y * e2z - e1z * e2y;
+				let ny = e1z * e2x - e1x * e2z;
+				let nz = e1x * e2y - e1y * e2x;
+
+				const len = Math.hypot(nx, ny, nz);
+				if (len < eps) continue;
+				nx /= len; ny /= len; nz /= len;
+
+				// Accumulate
+				normals[i0].x += nx; normals[i0].y += ny; normals[i0].z += nz; counts[i0]++;
+				normals[i1].x += nx; normals[i1].y += ny; normals[i1].z += nz; counts[i1]++;
+				normals[i2].x += nx; normals[i2].y += ny; normals[i2].z += nz; counts[i2]++;
+			}
+
+			// Normalize vertex normals
+			for (let i = 0; i < vertexCount; i++) {
+				const c = counts[i];
+				if (c > 0) {
+					let nx = normals[i].x / c;
+					let ny = normals[i].y / c;
+					let nz = normals[i].z / c;
+					const len = Math.hypot(nx, ny, nz);
+					if (len > 0) {
+						nx /= len; ny /= len; nz /= len;
+						normals[i].x = nx; normals[i].y = ny; normals[i].z = nz;
+					} else {
+						normals[i].x = 0; normals[i].y = 0; normals[i].z = 1;
+					}
+				} else {
+					normals[i].x = 0; normals[i].y = 0; normals[i].z = 1;
+				}
+			}
+
+			return normals;
+		}
+        
+        function clearCapture() {
+            currentLandmarks = null;
+            isProcessing = false;
+            document.getElementById('exportBtn').disabled = true;
+            document.getElementById('objPreview').style.display = 'none';
+            updateStatus('Capture cleared. Ready to capture new face mesh.');
+        }
+        
+        function updateStatus(message) {
+            document.getElementById('status').textContent = message;
+        }
+        
+        function drawFaceMeshTriangles(ctx, landmarks) {
+            if (!FACE_TRIANGLES || FACE_TRIANGLES.length === 0) {
+                return;
+            }
+            
+            // Draw each triangle with a unique color
+            FACE_TRIANGLES.forEach((triangle, index) => {
+                if (triangle.length !== 3) return;
+                
+                const [i0, i1, i2] = triangle;
+                
+                // Validate triangle indices
+                if (i0 >= landmarks.length || i1 >= landmarks.length || i2 >= landmarks.length) {
+                    return;
+                }
+                
+                const v0 = landmarks[i0];
+                const v1 = landmarks[i1];
+                const v2 = landmarks[i2];
+                
+                // Validate landmark data
+                if (!v0 || !v1 || !v2 || 
+                    typeof v0.x !== 'number' || typeof v0.y !== 'number' ||
+                    typeof v1.x !== 'number' || typeof v1.y !== 'number' ||
+                    typeof v2.x !== 'number' || typeof v2.y !== 'number') {
+                    return;
+                }
+                
+                // Calculate unique hue for this triangle
+                const hue = (index / FACE_TRIANGLES.length) * 360; // 0 to 360 degrees
+                
+                // Convert HSV to RGB
+                const color = hsvToRgb(hue, 1.0, 1.0); // Full saturation and value
+                const colorString = `rgba(${color.r}, ${color.g}, ${color.b}, 0.3)`; // Semi-transparent
+                
+                // Draw triangle
+                ctx.fillStyle = colorString;
+                ctx.beginPath();
+                ctx.moveTo(v0.x * canvas.width, v0.y * canvas.height);
+                ctx.lineTo(v1.x * canvas.width, v1.y * canvas.height);
+                ctx.lineTo(v2.x * canvas.width, v2.y * canvas.height);
+                ctx.closePath();
+                ctx.fill();
+                
+                // Draw triangle outline
+                ctx.strokeStyle = `rgba(${color.r}, ${color.g}, ${color.b}, 0.8)`;
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            });
+        }
+        
+        function hsvToRgb(h, s, v) {
+            // Convert HSV to RGB
+            const c = v * s;
+            const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+            const m = v - c;
+            
+            let r, g, b;
+            
+            if (h >= 0 && h < 60) {
+                r = c; g = x; b = 0;
+            } else if (h >= 60 && h < 120) {
+                r = x; g = c; b = 0;
+            } else if (h >= 120 && h < 180) {
+                r = 0; g = c; b = x;
+            } else if (h >= 180 && h < 240) {
+                r = 0; g = x; b = c;
+            } else if (h >= 240 && h < 300) {
+                r = x; g = 0; b = c;
+            } else {
+                r = c; g = 0; b = x;
+            }
+            
+            return {
+                r: Math.round((r + m) * 255),
+                g: Math.round((g + m) * 255),
+                b: Math.round((b + m) * 255)
+            };
+        }
+        
+        function exportTestCube() {
+            // Create a simple test cube to verify Unity can import OBJ files
+            const cubeVertices = [
+                // Front face
+                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
+                // Back face
+                [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1]
+            ];
+            
+            const cubeFaces = [
+                // Front face
+                [1, 2, 3], [1, 3, 4],
+                // Back face
+                [5, 7, 6], [5, 8, 7],
+                // Left face
+                [1, 4, 8], [1, 8, 5],
+                // Right face
+                [2, 6, 7], [2, 7, 3],
+                // Top face
+                [3, 7, 8], [3, 8, 4],
+                // Bottom face
+                [1, 5, 6], [1, 6, 2]
+            ];
+            
+            let obj = '# Test Cube for Unity Import\n';
+            obj += '# Generated on ' + new Date().toISOString() + '\n\n';
+            
+            // Vertices
+            obj += '# Vertices\n';
+            cubeVertices.forEach(vertex => {
+                obj += `v ${vertex[0]} ${vertex[1]} ${vertex[2]}\n`;
+            });
+            
+            obj += '\n# Faces\n';
+            cubeFaces.forEach(face => {
+                obj += `f ${face[0]} ${face[1]} ${face[2]}\n`;
+            });
+            
+            // Create download
+            const blob = new Blob([obj], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            
+            const downloadLink = document.getElementById('downloadLink');
+            downloadLink.href = url;
+            downloadLink.download = `test_cube_${Date.now()}.obj`;
+            downloadLink.click();
+            
+            updateStatus('Test cube exported! Try importing this into Unity first.');
+        }
+    </script>
+</body>
+</html>
